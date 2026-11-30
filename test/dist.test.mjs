@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { pbkdf2Sync } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -85,7 +84,8 @@ test('built site hides the admin and keeps the public catalogue light', () => {
   assert.ok(gzipSync(readFileSync('dist/data/produits-index.json')).length < 200 * 1024);
 
   assert.match(admin, /<meta name="robots" content="noindex">/);
-  assert.match(admin, /connect-src 'self' https:\/\/api\.github\.com/);
+  assert.match(admin, /connect-src 'self';/);
+  assert.doesNotMatch(admin, /api\.github\.com/);
   assert.match(admin, /img-src 'self' data: blob:/);
   assert.match(admin, /assets\/js\/admin\.js\?v=/);
   assert.match(admin, /assets\/css\/admin\.css\?v=/);
@@ -109,7 +109,9 @@ test('built site hides the admin and keeps the public catalogue light', () => {
   assert.doesNotMatch(robots, /admin/);
   assert.match(robots, /Sitemap: https:\/\/prumysl\.ma\/sitemap\.xml/);
   assert.doesNotMatch(sitemap, /admin\.html/);
-  assert.match(headers, /\/admin\.html\n {2}Content-Security-Policy:.*api\.github\.com/);
+  assert.match(headers, /\/admin\.html\n {2}Content-Security-Policy:.*img-src 'self' data: blob:.*connect-src 'self';/);
+  assert.doesNotMatch(headers, /api\.github\.com/);
+  assert.doesNotMatch(htaccess, /api\.github\.com/);
   assert.match(headers, /\/data\/\*/);
   assert.match(htaccess, /<Files "admin\.html">/);
   assert.match(htaccess, /AddType application\/json \.json/);
@@ -159,36 +161,68 @@ function textFiles(dir, found = []) {
   return found;
 }
 
-function gateFrom(source) {
-  const block = source.match(/const GATE = \{([\s\S]*?)\};/);
-  assert.ok(block, 'admin.js must declare the GATE block');
-  const iterations = Number(block[1].match(/iterations:\s*(\d+)/)?.[1]);
-  const salt = block[1].match(/salt:\s*'([A-Za-z0-9+/=]+)'/)?.[1];
-  const hash = block[1].match(/hash:\s*'([A-Za-z0-9+/=]+)'/)?.[1];
-  return { iterations, salt, hash };
-}
+const ADMIN_JS = ['assets/js/admin.js', 'dist/assets/js/admin.js'];
 
-test('admin opens behind a password gate that stores only a salted hash', () => {
+test('admin signs in through the Cloudflare Worker, never with a GitHub token', () => {
   // Runs after the build test above (tests in one file run in order).
-  for (const file of ['assets/js/admin.js', 'dist/assets/js/admin.js']) {
+  for (const file of ADMIN_JS) {
     const js = readFileSync(file, 'utf8');
-    const gate = gateFrom(js);
-    assert.ok(gate.iterations >= 100000, 'PBKDF2 iterations too low');
-    assert.equal(Buffer.from(gate.salt, 'base64').length, 16);
-    assert.equal(Buffer.from(gate.hash, 'base64').length, 32);
+    // No direct GitHub calls, no token in the page or in browser storage.
+    assert.doesNotMatch(js, /api\.github\.com/, `${file}: must not call GitHub directly`);
+    assert.doesNotMatch(js, /Authorization/, `${file}: must not send an Authorization header`);
+    assert.doesNotMatch(js, /Bearer/, `${file}: no bearer token`);
+    assert.doesNotMatch(js, /github_pat_|ghp_/, `${file}: no GitHub token or token instructions`);
+    assert.doesNotMatch(js, /name="token"/, `${file}: no token field`);
+    assert.doesNotMatch(js, /localStorage\.(setItem|getItem)/, `${file}: nothing kept in localStorage`);
+    assert.doesNotMatch(js, /const GATE = \{/, `${file}: the old in-page hash is gone`);
+    // Real mode goes to the same-origin Worker with the session cookie.
+    assert.match(js, /const API = '\/api\/admin';/);
+    assert.match(js, /api\(method, `\/github\$\{path\}`, body\)/);
+    assert.match(js, /credentials: 'same-origin'/);
+    assert.match(js, /'X-Prumysl-Admin': '1'/);
+    assert.match(js, /api\('POST', '\/login', \{ proof \}\)/);
+    assert.match(js, /api\('POST', '\/logout'\)/);
+    // The browser derives the proof; the password is never sent.
     assert.match(js, /crypto\.subtle\.deriveBits/);
     assert.match(js, /name: 'PBKDF2', hash: 'SHA-256'/);
-    assert.match(js, /function sameBytes\(/);
+    assert.doesNotMatch(js, /\{ password \}|password: /, `${file}: the password must not be posted`);
+    // Password screen first; Déconnexion ends the server session.
     assert.match(js, /function renderGate\(/);
     assert.match(js, /<span>Mot de passe<\/span>/);
     assert.match(js, /Mot de passe incorrect/);
-    // Boot goes through the gate first, logout locks it again.
-    assert.match(js, /function boot\(\) \{\s*if \(!isUnlocked\(\)\) \{\s*renderGate\(\);/);
-    assert.match(js, /forgetToken\(\);\s*lock\(\);/);
-    // Publishing still needs the GitHub token.
-    assert.match(js, /Authorization: `Bearer \$\{token\}`/);
-    assert.match(js, /placeholder="github_pat_…"/);
+    assert.match(js, /async function boot\(\) \{/);
+    assert.match(js, /if \(!isUnlocked\(\)\) \{\s*renderGate\(\);/);
+    assert.match(js, /data-logout/);
+    // Demo mode keeps working without the Worker.
+    assert.match(js, /if \(mockMode\) \{\s*await prepareMock\(\);\s*return mockRequest\(method, path, body\);/);
   }
+});
+
+const SECRET_PATTERNS = [
+  [/github_pat_[A-Za-z0-9_]{20,}/, 'fine-grained GitHub token'],
+  [/\bgh[pousr]_[A-Za-z0-9]{30,}/, 'classic GitHub token'],
+  [/Bearer\s+[A-Za-z0-9_\-.=]{20,}/, 'bearer token'],
+  [/"(?:GITHUB_TOKEN|SESSION_SECRET|ADMIN_PASSWORD_HASH|ADMIN_PASSWORD_SALT)"\s*:\s*"[^"]+"/, 'secret value in config'],
+];
+
+test('no token or secret value is committed or published', () => {
+  const files = textFiles('.');
+  assert.ok(files.some((f) => f.startsWith('dist')), 'dist/ must be built');
+  for (const file of files) {
+    const content = readFileSync(file, 'utf8');
+    for (const [pattern, label] of SECRET_PATTERNS) {
+      assert.doesNotMatch(content, pattern, `${file}: ${label}`);
+    }
+  }
+  // The Worker stays out of the published site.
+  assert.equal(existsSync('dist/workers'), false);
+  for (const file of textFiles('dist')) {
+    assert.doesNotMatch(readFileSync(file, 'utf8'), /GITHUB_TOKEN|SESSION_SECRET|ADMIN_PASSWORD_HASH/, `${file}: Worker code in dist`);
+  }
+  // Wrangler config declares no secret values.
+  const wrangler = readFileSync('workers/admin-api/wrangler.jsonc', 'utf8');
+  assert.match(wrangler, /"pattern": "prumysl\.ma\/api\/admin\*"/);
+  assert.doesNotMatch(wrangler, /"(GITHUB_TOKEN|SESSION_SECRET|ADMIN_PASSWORD_HASH|ADMIN_PASSWORD_SALT)"\s*:/);
 });
 
 test('the admin password itself is not published anywhere', () => {
@@ -196,7 +230,7 @@ test('the admin password itself is not published anywhere', () => {
   assert.ok(files.some((f) => f.startsWith('dist')), 'dist/ must be built');
 
   // No literal comparison against a typed password in the shipped code.
-  for (const file of ['assets/js/admin.js', 'dist/assets/js/admin.js']) {
+  for (const file of [...ADMIN_JS, 'workers/admin-api/src/index.mjs']) {
     const js = readFileSync(file, 'utf8');
     assert.doesNotMatch(js, /password\s*[!=]==?\s*['"`][^'"`]/i);
     assert.doesNotMatch(js, /['"`][^'"`]+['"`]\s*[!=]==?\s*password/i);
@@ -205,9 +239,6 @@ test('the admin password itself is not published anywhere', () => {
   // The plaintext is never committed. Locally, set PRUMYSL_ADMIN_PASSWORD to check it and its variants.
   const secret = process.env.PRUMYSL_ADMIN_PASSWORD;
   if (!secret) return;
-  const gate = gateFrom(readFileSync('assets/js/admin.js', 'utf8'));
-  const derived = pbkdf2Sync(secret, Buffer.from(gate.salt, 'base64'), gate.iterations, 32, 'sha256');
-  assert.ok(derived.equals(Buffer.from(gate.hash, 'base64')), 'PRUMYSL_ADMIN_PASSWORD does not match the hash in admin.js');
   const variants = [...new Set([
     secret,
     secret.toLowerCase(),

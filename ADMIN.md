@@ -1,44 +1,75 @@
 # Publier le catalogue
 
-La page d’administration est ici, une fois le site en ligne :
+La page d’administration est ici :
 
 **https://prumysl.ma/admin**
 
 Elle n’apparaît pas dans le menu, ni dans Google. Enregistrez-la dans les favoris du navigateur que vous utilisez pour le catalogue.
 
-En local, après `node build.mjs`, la même page est servie par `node dev-server.mjs` à l’adresse `http://localhost:4173/admin.html`.
-
 ## 0. Ouvrir la page avec le mot de passe
 
 1. Ouvrez **https://prumysl.ma/admin**.
 2. Tapez le mot de passe dans la case **Mot de passe**, puis cliquez sur **Entrer**.
-3. Si le mot de passe est faux, le message « Mot de passe incorrect » s’affiche. Retapez-le doucement (attention aux majuscules et aux points).
+3. Si le mot de passe est faux, le message « Mot de passe incorrect » s’affiche. Retapez-le doucement (attention aux majuscules et aux points). Après 5 erreurs, il faut attendre environ 15 minutes.
 
-Le mot de passe reste valable tant que l’onglet est ouvert. Si vous fermez l’onglet, il sera redemandé.
+C’est tout : pas de jeton à coller. Vous arrivez directement dans le catalogue.
 
-Pour refermer l’administration : **Déconnexion** (dans le catalogue) ou **Verrouiller** (sur l’écran du jeton). Le mot de passe sera redemandé.
+La session reste ouverte 12 heures au plus, ou jusqu’à la fermeture du navigateur. **Déconnexion** la ferme tout de suite, et le mot de passe sera redemandé.
 
-**Changer le mot de passe** : demandez qu’on le mette à jour dans le site. Le site ne garde jamais le mot de passe lui-même, seulement une version chiffrée. Ne l’écrivez dans aucun fichier du site.
+## 1. Comment c’est protégé
 
-Bon à savoir : le mot de passe cache la page aux curieux. Ce qui protège vraiment le catalogue, c’est le jeton GitHub ci-dessous. Sans lui, personne ne peut rien publier.
+- Le mot de passe est vérifié par un petit programme Cloudflare (un « Worker »), à l’adresse `prumysl.ma/api/admin`. Le site lui-même ne contient ni le mot de passe, ni de quoi le vérifier.
+- La publication passe toujours par GitHub, en coulisses. Le jeton GitHub qui le permet est rangé **uniquement dans Cloudflare**, comme secret du Worker. Il n’est jamais dans la page, ni dans ce navigateur, ni dans le dépôt.
+- Le Worker n’accepte que ce dont la page a besoin : lire et modifier `src/data/produits.json` et les photos `assets/img/produits/*.webp`, sur `slahmaid/pr`, branche `main`. Tout le reste est refusé.
 
-## 1. Créer le jeton GitHub
+Ne copiez jamais le mot de passe ni le jeton dans un message, un fichier du site ou un commit.
 
-Le site n’a pas de serveur. Le navigateur écrit directement dans le dépôt `slahmaid/pr`, sur la branche `main`. Il lui faut un jeton personnel fin (fine-grained personal access token).
+## 2. Installation dans Cloudflare (une seule fois)
+
+Le code du Worker est dans `workers/admin-api/`. Il n’est pas publié avec le site.
+
+Le Worker a besoin de quatre secrets. Leurs noms (les valeurs ne s’écrivent nulle part ailleurs que dans Cloudflare) :
+
+| Nom | Ce que c’est |
+| --- | --- |
+| `ADMIN_PASSWORD_SALT` | donné par le script ci-dessous |
+| `ADMIN_PASSWORD_HASH` | donné par le script ci-dessous |
+| `SESSION_SECRET` | donné par le script ci-dessous |
+| `GITHUB_TOKEN` | le jeton GitHub (voir plus bas) |
+
+**Les trois premiers** : sur votre ordinateur, dans PowerShell, dans le dossier du site :
+
+```
+node workers/admin-api/make-secrets.mjs
+```
+
+Le script demande le mot de passe deux fois (rien ne s’affiche quand vous tapez), puis affiche les trois valeurs. Il n’enregistre rien.
+
+**Le jeton GitHub** :
 
 1. Ouvrez [Générer un jeton fin](https://github.com/settings/personal-access-tokens/new).
-2. Nom : `Prumysl catalogue`. Expiration : 90 jours. Il faudra en créer un autre ensuite.
+2. Nom : `Prumysl catalogue (Cloudflare)`. Choisissez une date d’expiration et notez-la : il faudra le remplacer ce jour-là.
 3. **Repository access** : *Only select repositories*, puis uniquement **slahmaid/pr**.
 4. **Permissions** → Repository permissions :
-   - **Contents** : Read and write (obligatoire, pour enregistrer les articles et les photos).
+   - **Contents** : Read and write (obligatoire).
    - **Actions** : Read-only (pour afficher « en ligne » après la publication).
-5. **Generate token**, puis copiez la valeur. Elle commence par `github_pat_` et GitHub ne la réaffichera pas.
+5. **Generate token**, puis copiez la valeur directement dans Cloudflare, secret `GITHUB_TOKEN`.
 
 Le compte GitHub qui crée le jeton doit avoir le droit de pousser sur `main`.
 
-## 2. Se connecter
+**Ajouter un secret dans Cloudflare** : Workers & Pages → le Worker `prumysl-admin-api` → Settings → Variables and Secrets → Add. Type **Secret**, le nom exact du tableau, la valeur, puis **Deploy**.
 
-Après le mot de passe, collez le jeton, puis **Se connecter**. Il est gardé dans ce navigateur seulement (`localStorage`). La fois suivante, après le mot de passe, vous arrivez directement dans le catalogue. **Déconnexion** efface le jeton et referme la page (le mot de passe sera redemandé). Ne le copiez pas dans un message et ne l’envoyez à personne : avec ce jeton, on peut modifier le dépôt.
+Ou, depuis le dossier `workers/admin-api`, avec Wrangler : `npx wrangler secret put GITHUB_TOKEN` (la valeur est demandée sans s’afficher). Même chose pour les trois autres noms.
+
+**L’adresse** : le Worker répond sur la route `prumysl.ma/api/admin*` (déjà écrite dans `workers/admin-api/wrangler.jsonc`).
+
+## Changer le mot de passe
+
+On ne touche pas à la page. Relancez `node workers/admin-api/make-secrets.mjs` avec le nouveau mot de passe, puis remplacez dans Cloudflare les secrets `ADMIN_PASSWORD_SALT` et `ADMIN_PASSWORD_HASH`. Pour fermer aussi toutes les sessions ouvertes, remplacez `SESSION_SECRET`.
+
+## Changer le jeton GitHub
+
+Créez un nouveau jeton (mêmes réglages), remplacez le secret `GITHUB_TOKEN` dans Cloudflare, puis supprimez l’ancien jeton sur GitHub. Si la page dit « GitHub refuse le jeton enregistré dans Cloudflare », c’est qu’il a expiré ou a été supprimé.
 
 ## 3. Articles
 
@@ -72,10 +103,12 @@ Le fichier dépasse 1 Mo. S’il est trop gros pour l’API « contents » de Gi
 
 Le déploiement reconstruit le site : une page et un fichier JSON par famille, plus un index de recherche chargé seulement quand un visiteur tape dans le champ. Le fichier `produits.json` reste la source unique des articles.
 
-Ensuite la page suit le workflow *Deploy to GitHub Pages*. Quand il est vert, le lien **Voir le catalogue en ligne** ouvre `https://prumysl.ma/produits`. Comptez en général une minute. Sans la permission Actions, le commit est quand même sur `main`, mais le statut ne s’affiche pas.
+Ensuite la page suit le workflow *Deploy to GitHub Pages*. Quand il est vert, le lien **Voir le catalogue en ligne** ouvre `https://prumysl.ma/produits`. Comptez en général une minute. Si le jeton GitHub rangé dans Cloudflare n’a pas la permission Actions, le commit est quand même sur `main`, mais le statut ne s’affiche pas.
 
 Un article sans photo garde le cadre blanc d’aujourd’hui. Un article avec photo l’affiche, avec un texte alternatif égal au nom.
 
-## 6. Essai sans jeton
+## 6. Essai sans Cloudflare (mode démonstration)
 
-`admin.html?mock=1` ouvre le même écran, après le même mot de passe. Le catalogue est lu dans `data/produits.json` (produit par `node build.mjs`), pas intégré dans la page. Collez un jeton factice qui commence par `github_pat_` : rien n’est envoyé à GitHub. Utile pour vérifier l’écran, pas pour publier.
+En local, après `node build.mjs`, lancez `node dev-server.mjs`, puis ouvrez `http://localhost:4173/admin.html?mock=1`.
+
+Le même écran s’ouvre après un mot de passe. En démonstration, n’importe quel mot de passe fonctionne (sauf un qui contient « refuse », pour voir le message d’erreur). Le catalogue est lu dans `data/produits.json`, rien n’est envoyé à GitHub ni au Worker. Utile pour vérifier l’écran, pas pour publier.

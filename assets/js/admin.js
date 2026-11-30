@@ -39,25 +39,20 @@ const CATALOGUE_URL = '__CATALOGUE_URL__';
 // Left null on purpose: build.mjs must not inline the catalogue into this file.
 const SEED = null;
 if (SEED) throw new Error('Le catalogue ne doit pas être intégré dans cette page.');
-const TOKEN_KEY = 'prumysl.admin.token';
-const MOCK_KEY = 'prumysl.admin.mockToken';
-const UNLOCK_KEY = 'prumysl.admin.unlocked';
+// Demo mode only: remembers the local unlock for this tab.
+const MOCK_UNLOCK_KEY = 'prumysl.admin.mockUnlocked';
 
-// Password gate in front of the admin. Only a salted PBKDF2 hash is stored here, never the
-// password. GitHub Pages has no server, so this hides the page from casual visitors: writing
-// to the repository still requires the GitHub token below. To change the password, derive a
-// new salt and hash (PBKDF2-HMAC-SHA256, same iterations, 32 bytes) and replace both values.
-const GATE = {
-  iterations: 210000,
-  salt: 'LWkGeEr1D15altdBheW/xg==',
-  hash: 'Fku6rvcfRrEDqKHOnZUCWdbLj+8mwbQJEK8LZC4ogGY=',
-};
+// Real mode talks only to the Cloudflare Worker on this same site
+// (workers/admin-api). It checks the password, keeps an httpOnly session cookie and
+// holds the GitHub token. This page never sees a token and never calls GitHub directly.
+const API = '/api/admin';
 
 const params = new URLSearchParams(location.search);
 const mockMode = params.has('mock') ? (params.get('mock') || '1') : '';
 
 const root = document.querySelector('#admin');
-let token = '';
+let serverSession = false;
+let loginParams = null;
 let baseline = null;
 let draft = null;
 let knownSha = '';
@@ -124,11 +119,13 @@ async function blobToBase64(blob) {
 
 function githubMessage(status, data) {
   const api = data && typeof data.message === 'string' ? data.message : '';
-  if (status === 401) return 'Jeton refusé. Déconnectez-vous, puis collez un nouveau jeton.';
+  if (data?.error === 'session') return 'Session expirée. Saisissez de nouveau le mot de passe.';
+  if (data?.error && data.error !== 'github') return api || 'Le serveur d’administration a refusé la demande.';
+  if (status === 401) return 'GitHub refuse le jeton enregistré dans Cloudflare. Il faut le remplacer (voir ADMIN.md).';
   if (status === 403) {
-    return `Accès refusé. Le jeton doit autoriser Contents en lecture et écriture sur ${SITE.owner}/${SITE.repo}.${api ? ` (${api})` : ''}`;
+    return `Accès refusé par GitHub. Le jeton enregistré dans Cloudflare doit autoriser Contents en lecture et écriture sur ${SITE.owner}/${SITE.repo}.${api ? ` (${api})` : ''}`;
   }
-  if (status === 404) return `Introuvable. Vérifiez que le jeton a accès au dépôt ${SITE.owner}/${SITE.repo}.`;
+  if (status === 404) return `Introuvable. Vérifiez que le jeton enregistré dans Cloudflare a accès au dépôt ${SITE.owner}/${SITE.repo}.`;
   return `GitHub a renvoyé une erreur${api ? ` (${api})` : '.'}`;
 }
 
@@ -164,7 +161,6 @@ function createMock(scenario, seed) {
     state.runs.set(state.commit.sha, { step: 0, url: 'https://github.com/slahmaid/pr/actions/runs/1' });
   };
   return async function mockRequest(method, path, body) {
-    if (token.includes('refuse')) fail(401, 'auth', 'Jeton refusé.');
     if (method === 'GET' && path === `/repos/${SITE.owner}/${SITE.repo}`) return { full_name: `${SITE.owner}/${SITE.repo}` };
     if (method === 'GET' && path.startsWith(`/repos/${SITE.owner}/${SITE.repo}/contents/`)) {
       const filePath = decodeURIComponent(path.split('/contents/')[1].split('?')[0]);
@@ -208,7 +204,7 @@ function createMock(scenario, seed) {
       return { object: { sha: body.sha } };
     }
     if (method === 'GET' && path.includes('/actions/runs')) {
-      const sha = new URL(`https://api.github.com${path}`).searchParams.get('head_sha');
+      const sha = new URLSearchParams(path.split('?')[1] || '').get('head_sha');
       const run = state.runs.get(sha);
       if (!run) return { workflow_runs: [] };
       run.step += 1;
@@ -278,39 +274,56 @@ async function fetchCatalogueFile() {
   return readBlob(entry.sha);
 }
 
-async function gh(method, path, body) {
-  if (mockMode) {
-    await prepareMock();
-    return mockRequest(method, path, body);
-  }
+// Same-origin call to the admin Worker. The session cookie is httpOnly: this
+// script cannot read it, the browser just sends it back to /api/admin.
+async function api(method, path, body) {
   let response;
   try {
-    response = await fetch(`https://api.github.com${path}`, {
+    response = await fetch(`${API}${path}`, {
       method,
       cache: 'no-store',
+      credentials: 'same-origin',
       headers: {
-        Accept: 'application/vnd.github+json',
-        Authorization: `Bearer ${token}`,
-        'X-GitHub-Api-Version': '2022-11-28',
+        Accept: 'application/json',
+        'X-Prumysl-Admin': '1',
         ...(body ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch {
-    const err = new Error('Connexion à GitHub impossible. Vérifiez le réseau, puis réessayez.');
+    const err = new Error('Connexion au serveur impossible. Vérifiez le réseau, puis réessayez.');
     err.code = 'network';
     throw err;
   }
   const text = await response.text();
   let data = null;
-  if (text) {
-    try { data = JSON.parse(text); } catch { data = { message: text.slice(0, 180) }; }
+  const isJson = /json/i.test(response.headers.get('Content-Type') || '');
+  if (text && isJson) {
+    try { data = JSON.parse(text); } catch { data = null; }
   }
+  if (!isJson) {
+    const err = new Error('Le serveur d’administration ne répond pas encore. Réessayez plus tard.');
+    err.status = response.status;
+    err.code = 'offline';
+    throw err;
+  }
+  return { response, data };
+}
+
+async function gh(method, path, body) {
+  if (mockMode) {
+    await prepareMock();
+    return mockRequest(method, path, body);
+  }
+  const { response, data } = await api(method, `/github${path}`, body);
   if (!response.ok) {
     const err = new Error(githubMessage(response.status, data));
     err.status = response.status;
     const refUpdate = method === 'PATCH' && path.includes('/git/refs/');
-    if (response.status === 409 || (response.status === 422 && refUpdate)) err.code = 'conflict';
+    if (response.status === 401 && data?.error === 'session') {
+      serverSession = false;
+      err.code = 'session';
+    } else if (response.status === 409 || (response.status === 422 && refUpdate)) err.code = 'conflict';
     else if (response.status === 401) err.code = 'auth';
     else err.code = 'github';
     throw err;
@@ -387,22 +400,6 @@ function clearAllPending() {
   remoteUrls.clear();
 }
 
-function rememberToken(value) {
-  token = value;
-  if (mockMode) sessionStorage.setItem(MOCK_KEY, value);
-  else localStorage.setItem(TOKEN_KEY, value);
-}
-
-function forgetToken() {
-  token = '';
-  if (mockMode) sessionStorage.removeItem(MOCK_KEY);
-  else localStorage.removeItem(TOKEN_KEY);
-}
-
-function savedToken() {
-  return mockMode ? sessionStorage.getItem(MOCK_KEY) || '' : localStorage.getItem(TOKEN_KEY) || '';
-}
-
 async function loadCatalogue() {
   const file = await fetchCatalogueFile();
   const doc = parseDoc(file);
@@ -477,7 +474,7 @@ async function watchDeploy(sha) {
       data = await gh('GET', `/repos/${SITE.owner}/${SITE.repo}/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=5`);
     } catch (err) {
       if (err.status === 401 || err.status === 403) {
-        setStatus('info', 'Le catalogue est publié sur main. Pour suivre le déploiement, ajoutez la permission Actions : lecture seule au jeton.');
+        setStatus('info', 'Le catalogue est publié sur main. Pour suivre le déploiement, ajoutez la permission Actions : lecture seule au jeton GitHub enregistré dans Cloudflare.');
       } else {
         setStatus('info', 'Le catalogue est publié. Le statut du déploiement est indisponible pour le moment.');
       }
@@ -588,8 +585,8 @@ async function publish() {
     } else {
       setStatus('err', err.message || 'La publication a échoué.');
     }
-    if (err.code === 'auth') {
-      forgetToken();
+    if (err.code === 'session') {
+      setStatus('err', 'Votre session a expiré. Vos changements sont encore affichés, mais pas publiés. Cliquez sur Déconnexion, entrez de nouveau le mot de passe, puis refaites le changement.');
     }
   } finally {
     setBusy(false);
@@ -1098,38 +1095,78 @@ function base64ToBytes(value) {
   return bytes;
 }
 
-function sameBytes(a, b) {
-  // Constant-time comparison: always walks the full expected length.
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < b.length; i += 1) diff |= (a[i] ?? 0) ^ b[i];
-  return diff === 0;
-}
-
-async function checkPassword(password) {
+// The slow PBKDF2 step runs here, in the browser. Only the 32-byte result (the
+// "proof") goes to the Worker, which keeps a SHA-256 of it as a Cloudflare secret.
+// The password itself never leaves this page, and nothing here can check it alone.
+async function passwordProof(password, params) {
   if (!globalThis.crypto?.subtle) throw new Error('Ouvrez cette page en https pour saisir le mot de passe.');
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password.normalize('NFC')), 'PBKDF2', false, ['deriveBits']);
   const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', hash: 'SHA-256', salt: base64ToBytes(GATE.salt), iterations: GATE.iterations },
+    { name: 'PBKDF2', hash: 'SHA-256', salt: base64ToBytes(params.salt), iterations: params.iterations },
     key,
     256,
   );
-  return sameBytes(new Uint8Array(bits), base64ToBytes(GATE.hash));
+  return bytesToBase64(new Uint8Array(bits));
+}
+
+async function readSession() {
+  const { response, data } = await api('GET', '/session');
+  if (!response.ok) {
+    const err = new Error(data?.message || 'Le serveur d’administration ne répond pas encore. Réessayez plus tard.');
+    err.status = response.status;
+    err.code = data?.error || 'offline';
+    throw err;
+  }
+  serverSession = data?.authenticated === true;
+  if (typeof data?.salt === 'string' && Number.isInteger(data?.iterations) && data.iterations >= 100000) {
+    loginParams = { salt: data.salt, iterations: data.iterations };
+  }
+  return serverSession;
+}
+
+// Returns '' when the password is accepted, otherwise the message to show.
+async function checkPassword(password) {
+  if (mockMode) {
+    // Demo only: no server, nothing to protect. Any password opens it, except one
+    // containing "refuse", which shows the wrong-password message.
+    await sleep(150);
+    return /refuse/i.test(password) ? 'Mot de passe incorrect. Réessayez.' : '';
+  }
+  if (!loginParams) await readSession();
+  if (!loginParams) throw new Error('Le serveur d’administration ne répond pas encore. Réessayez plus tard.');
+  const proof = await passwordProof(password, loginParams);
+  const { response, data } = await api('POST', '/login', { proof });
+  if (response.ok && data?.authenticated === true) {
+    serverSession = true;
+    return '';
+  }
+  if (response.status === 401) return 'Mot de passe incorrect. Réessayez.';
+  if (response.status === 429) return data?.message || 'Trop d’essais. Attendez quelques minutes, puis réessayez.';
+  throw new Error(data?.message || 'Connexion impossible. Réessayez plus tard.');
 }
 
 function isUnlocked() {
+  if (!mockMode) return serverSession;
   try {
-    return sessionStorage.getItem(UNLOCK_KEY) === GATE.hash;
+    return sessionStorage.getItem(MOCK_UNLOCK_KEY) === '1';
   } catch {
     return false;
   }
 }
 
 function unlock() {
-  try { sessionStorage.setItem(UNLOCK_KEY, GATE.hash); } catch { /* private mode: stays unlocked until reload */ }
+  if (!mockMode) return;
+  try { sessionStorage.setItem(MOCK_UNLOCK_KEY, '1'); } catch { /* private mode: stays unlocked until reload */ }
 }
 
-function lock() {
-  try { sessionStorage.removeItem(UNLOCK_KEY); } catch { /* nothing stored */ }
+// Closes the admin: ends the server session (cookie cleared by the Worker) and shows the password screen.
+async function lock() {
+  if (mockMode) {
+    try { sessionStorage.removeItem(MOCK_UNLOCK_KEY); } catch { /* nothing stored */ }
+    return;
+  }
+  serverSession = false;
+  try { await api('POST', '/logout'); } catch { /* the cookie also expires on its own */ }
 }
 
 function renderGate(message) {
@@ -1150,7 +1187,8 @@ function renderGate(message) {
           </label>
           <div class="admin-actions"><button class="btn btn--solid" type="submit">Entrer</button></div>
         </form>
-        <p class="admin-note">Le mot de passe reste valable jusqu’à la fermeture de cet onglet. Verrouiller ou Déconnexion le redemande.</p>
+        <p class="admin-note">La session reste ouverte 12 heures au plus, ou jusqu’à la fermeture du navigateur. Déconnexion la ferme tout de suite. Cette page n’est pas dans le menu du site, enregistrez-la.</p>
+        ${mockMode ? '<p class="admin-mock">Mode démonstration : n’importe quel mot de passe ouvre l’écran, rien n’est envoyé à GitHub.</p>' : ''}
       </div>
     </section>`;
   const form = root.querySelector('[data-gate]');
@@ -1173,18 +1211,18 @@ function renderGate(message) {
     }
     err.textContent = '';
     submit.disabled = true;
-    let ok = false;
+    let problem = '';
     try {
-      ok = await checkPassword(value);
+      problem = await checkPassword(value);
     } catch (error) {
       err.textContent = error.message || 'Vérification impossible.';
       submit.disabled = false;
       return;
     }
-    if (!ok) {
+    if (problem) {
       await sleep(900);
       input.value = '';
-      err.textContent = 'Mot de passe incorrect. Réessayez.';
+      err.textContent = problem;
       submit.disabled = false;
       input.focus();
       return;
@@ -1195,72 +1233,22 @@ function renderGate(message) {
   });
 }
 
-function renderLogin(message) {
+// Signed in, but the catalogue could not be loaded (GitHub or network problem).
+function renderProblem(message) {
   root.innerHTML = `
     <section class="admin-login" data-theme="dark">
       <a class="logo" href="./" aria-label="Prumysl — accueil"><svg class="logo__svg" viewBox="0 0 265 80" aria-hidden="true"><use href="#logo"/></svg></a>
       <div class="admin-card" data-theme="light">
         <p class="eyebrow">Administration</p>
         <h1 class="display">Catalogue</h1>
-        <p class="lead">Publiez les articles sur le site, depuis ce navigateur. Rien n’est envoyé tant que le jeton n’est pas reconnu.</p>
-        <h2 class="h3">Créer le jeton GitHub</h2>
-        <ol class="admin-steps">
-          <li>Ouvrez <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">les jetons fins GitHub</a>. Nom : « Prumysl catalogue ». Expiration : 90 jours.</li>
-          <li>Repository access : Only select repositories, puis <strong>slahmaid/pr</strong> uniquement.</li>
-          <li>Permissions du dépôt : <strong>Contents : Read and write</strong>. Pour suivre la mise en ligne : <strong>Actions : Read-only</strong>.</li>
-          <li>Generate token, copiez la valeur (elle commence par github_pat_) et collez-la ci-dessous.</li>
-        </ol>
-        <form data-login novalidate>
-          <label class="admin-field"><span>Jeton d’accès</span>
-            <span class="admin-token">
-              <input name="token" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="github_pat_…">
-              <button type="button" class="admin-textbtn" data-reveal>Afficher</button>
-            </span>
-            <p class="admin-err" data-login-err></p>
-          </label>
-          <div class="admin-actions"><button class="btn btn--solid" type="submit">Se connecter</button> <button type="button" class="admin-textbtn" data-lock>Verrouiller</button></div>
-        </form>
-        <p class="admin-note">Le jeton reste dans ce navigateur seulement. Déconnexion l’efface. Ne le partagez pas : il permet de modifier le dépôt. Cette page n’est pas dans le menu du site, enregistrez-la.</p>
-        ${mockMode ? '<p class="admin-mock">Mode démonstration : rien n’est envoyé à GitHub.</p>' : ''}
+        <p class="admin-err" role="alert">${esc(message)}</p>
+        <div class="admin-actions"><button class="btn btn--solid" type="button" data-retry>Réessayer</button> <button type="button" class="admin-textbtn" data-logout>Déconnexion</button></div>
       </div>
     </section>`;
-  const form = root.querySelector('[data-login]');
-  const err = root.querySelector('[data-login-err]');
-  if (message) err.textContent = message;
-  root.querySelector('[data-lock]').addEventListener('click', () => {
-    lock();
+  root.querySelector('[data-retry]').addEventListener('click', () => startAdmin());
+  root.querySelector('[data-logout]').addEventListener('click', async () => {
+    await lock();
     renderGate();
-  });
-  root.querySelector('[data-reveal]').addEventListener('click', () => {
-    const input = form.elements.namedItem('token');
-    const show = input.type === 'password';
-    input.type = show ? 'text' : 'password';
-    root.querySelector('[data-reveal]').textContent = show ? 'Masquer' : 'Afficher';
-  });
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const value = fieldValue(form, 'token').trim();
-    if (!value) {
-      err.textContent = 'Collez le jeton GitHub.';
-      return;
-    }
-    if (!/^(github_pat_|ghp_)/.test(value)) {
-      err.textContent = 'Le jeton doit commencer par github_pat_ ou ghp_.';
-      return;
-    }
-    err.textContent = '';
-    form.querySelector('button[type="submit"]').disabled = true;
-    token = value;
-    try {
-      await gh('GET', `/repos/${SITE.owner}/${SITE.repo}`);
-      await loadCatalogue();
-      rememberToken(value);
-      renderApp();
-    } catch (error) {
-      token = '';
-      err.textContent = error.message || 'Connexion impossible.';
-      form.querySelector('button[type="submit"]').disabled = false;
-    }
   });
 }
 
@@ -1380,10 +1368,9 @@ function renderApp() {
   root.querySelector('[data-logout]').addEventListener('click', async () => {
     if (dirty() && !await confirmBox('Des modifications ne sont pas publiées. Se déconnecter quand même ?', 'Se déconnecter')) return;
     clearAllPending();
-    forgetToken();
-    lock();
     baseline = null;
     draft = null;
+    await lock();
     renderGate();
   });
   ui.list.addEventListener('click', onListClick);
@@ -1624,7 +1611,19 @@ window.addEventListener('beforeunload', (event) => {
   event.returnValue = '';
 });
 
-function boot() {
+// The previous version kept a GitHub token in this browser. Delete it: it is no longer used.
+const RETIRED_TOKEN_KEY = 'prumysl.admin.token';
+
+async function boot() {
+  try { localStorage.removeItem(RETIRED_TOKEN_KEY); } catch { /* storage blocked */ }
+  if (!mockMode) {
+    try {
+      await readSession();
+    } catch (err) {
+      renderGate(err.message);
+      return;
+    }
+  }
   if (!isUnlocked()) {
     renderGate();
     return;
@@ -1638,27 +1637,17 @@ async function startAdmin() {
     return;
   }
   root.innerHTML = '<p class="admin-boot">Chargement de l\'administration…</p>';
-  if (mockMode) {
-    try {
-      await prepareMock();
-    } catch (err) {
-      renderLogin(err.message || 'Le catalogue de démonstration est introuvable.');
-      return;
-    }
-  }
-  const existing = savedToken();
-  if (!existing) {
-    renderLogin();
-    return;
-  }
-  token = existing;
   try {
+    if (mockMode) await prepareMock();
     await gh('GET', `/repos/${SITE.owner}/${SITE.repo}`);
     await loadCatalogue();
     renderApp();
   } catch (err) {
-    forgetToken();
-    renderLogin(err.message || 'Le jeton enregistré n’est plus valable.');
+    if (err.code === 'session') {
+      renderGate(err.message);
+      return;
+    }
+    renderProblem(err.message || 'Le catalogue est introuvable.');
   }
 }
 

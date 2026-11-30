@@ -88,9 +88,10 @@ function makeCsp({ connect = ["'self'"], img = ["'self'", 'data:'] } = {}) {
 }
 const cspMeta = makeCsp();
 const cspHeader = `${cspMeta}; frame-ancestors 'none'; upgrade-insecure-requests`;
-// The admin page talks to GitHub from the browser. Other pages stay closed.
+// The admin page only talks to its own site (/api/admin, a Cloudflare Worker that holds
+// the GitHub token). It also needs blob: images for local photo previews.
 const adminCspMeta = makeCsp({
-  connect: ["'self'", 'https://api.github.com'],
+  connect: ["'self'"],
   img: ["'self'", 'data:', 'blob:'],
 });
 const adminCspHeader = `${adminCspMeta}; frame-ancestors 'none'; upgrade-insecure-requests`;
@@ -261,6 +262,11 @@ adminJs = adminJs
   .replaceAll("from './catalogue.js'", `from './catalogue.js?v=${catalogueHash}'`);
 if (adminJs.includes('const SEED = {') || adminJs.includes('__CATALOGUE_URL__')) {
   throw new Error('admin.js: le catalogue ne doit pas être intégré dans la page');
+}
+// The GitHub token lives only in the Cloudflare Worker (workers/admin-api). The page must
+// never call GitHub itself or carry a token.
+if (/api\.github\.com|Authorization|github_pat_|ghp_[A-Za-z0-9]/.test(adminJs)) {
+  throw new Error('admin.js: la page ne doit ni appeler GitHub directement ni contenir de jeton');
 }
 out('assets/css/admin.css', adminCss);
 out('assets/js/catalogue.js', catalogueJs);
@@ -528,7 +534,7 @@ ${Object.entries(securityHeaders).map(([k, v]) => `  ${k}: ${v}`).join('\n')}
   Cache-Control: public, max-age=604800
   Content-Type: application/json; charset=utf-8
 
-# Admin only: GitHub API and local image previews. Public pages keep connect-src 'self'.
+# Admin only: local image previews (blob:). Like every page, it connects only to this site.
 /admin.html
   Content-Security-Policy: ${adminCspHeader}
   X-Robots-Tag: noindex
@@ -576,7 +582,7 @@ ${Object.entries(securityHeaders).map(([k, v]) => `  Header always set ${k} "${v
     Header set Cache-Control "public, max-age=604800"
   </FilesMatch>
 
-  # Catalogue admin: allow api.github.com. The public pages keep the stricter policy above.
+  # Catalogue admin: allows blob: image previews. Like every page, it connects only to this site.
   <Files "admin.html">
     Header always unset Content-Security-Policy
     Header always set Content-Security-Policy "${adminCspHeader}"

@@ -1,0 +1,27 @@
+// Cloudflare Worker for https://prumysl.ma/api/admin* (catalogue admin).
+// Deploy from this folder:  npx wrangler deploy
+// Secrets are NOT in this file. Add them with `npx wrangler secret put <NAME>`
+// or in the dashboard (Settings > Variables and Secrets):
+//   ADMIN_PASSWORD_SALT, ADMIN_PASSWORD_HASH, SESSION_SECRET, GITHUB_TOKEN
+{
+  "name": "prumysl-admin-api",
+  "main": "src/index.mjs",
+  "compatibility_date": "2025-09-01",
+  // Only reachable on the site's own domain, never on a workers.dev address.
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "prumysl.ma/api/admin*", "zone_name": "prumysl.ma" }
+  ],
+  "vars": {
+    "ALLOWED_ORIGIN": "https://prumysl.ma"
+  },
+  // Login attempts per visitor IP, per Cloudflare location (the Worker also counts failures).
+  "ratelimits": [
+    {
+      "name": "LOGIN_LIMITER",
+      "namespace_id": "4201",
+      "simple": { "limit": 5, "period": 60 }
+    }
+  ]
+}
