@@ -8,6 +8,20 @@ Elle n’apparaît pas dans le menu, ni dans Google. Enregistrez-la dans les fav
 
 En local, après `node build.mjs`, la même page est servie par `node dev-server.mjs` à l’adresse `http://localhost:4173/admin.html`.
 
+## 0. Ouvrir la page avec le mot de passe
+
+1. Ouvrez **https://prumysl.ma/admin**.
+2. Tapez le mot de passe dans la case **Mot de passe**, puis cliquez sur **Entrer**.
+3. Si le mot de passe est faux, le message « Mot de passe incorrect » s’affiche. Retapez-le doucement (attention aux majuscules et aux points).
+
+Le mot de passe reste valable tant que l’onglet est ouvert. Si vous fermez l’onglet, il sera redemandé.
+
+Pour refermer l’administration : **Déconnexion** (dans le catalogue) ou **Verrouiller** (sur l’écran du jeton). Le mot de passe sera redemandé.
+
+**Changer le mot de passe** : demandez qu’on le mette à jour dans le site. Le site ne garde jamais le mot de passe lui-même, seulement une version chiffrée. Ne l’écrivez dans aucun fichier du site.
+
+Bon à savoir : le mot de passe cache la page aux curieux. Ce qui protège vraiment le catalogue, c’est le jeton GitHub ci-dessous. Sans lui, personne ne peut rien publier.
+
 ## 1. Créer le jeton GitHub
 
 Le site n’a pas de serveur. Le navigateur écrit directement dans le dépôt `slahmaid/pr`, sur la branche `main`. Il lui faut un jeton personnel fin (fine-grained personal access token).
@@ -24,7 +38,7 @@ Le compte GitHub qui crée le jeton doit avoir le droit de pousser sur `main`.
 
 ## 2. Se connecter
 
-Collez le jeton sur la page d’administration, puis **Se connecter**. Il est gardé dans ce navigateur seulement (`localStorage`). **Déconnexion** l’efface. Ne le copiez pas dans un message et ne l’envoyez à personne : avec ce jeton, on peut modifier le dépôt.
+Après le mot de passe, collez le jeton, puis **Se connecter**. Il est gardé dans ce navigateur seulement (`localStorage`). La fois suivante, après le mot de passe, vous arrivez directement dans le catalogue. **Déconnexion** efface le jeton et referme la page (le mot de passe sera redemandé). Ne le copiez pas dans un message et ne l’envoyez à personne : avec ce jeton, on peut modifier le dépôt.
 
 ## 3. Articles
 
@@ -64,4 +78,4 @@ Un article sans photo garde le cadre blanc d’aujourd’hui. Un article avec ph
 
 ## 6. Essai sans jeton
 
-`admin.html?mock=1` ouvre le même écran. Le catalogue est lu dans `data/produits.json` (produit par `node build.mjs`), pas intégré dans la page. Collez un jeton factice qui commence par `github_pat_` : rien n’est envoyé à GitHub. Utile pour vérifier l’écran, pas pour publier.
+`admin.html?mock=1` ouvre le même écran, après le même mot de passe. Le catalogue est lu dans `data/produits.json` (produit par `node build.mjs`), pas intégré dans la page. Collez un jeton factice qui commence par `github_pat_` : rien n’est envoyé à GitHub. Utile pour vérifier l’écran, pas pour publier.

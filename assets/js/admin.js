@@ -41,6 +41,17 @@ const SEED = null;
 if (SEED) throw new Error('Le catalogue ne doit pas être intégré dans cette page.');
 const TOKEN_KEY = 'prumysl.admin.token';
 const MOCK_KEY = 'prumysl.admin.mockToken';
+const UNLOCK_KEY = 'prumysl.admin.unlocked';
+
+// Password gate in front of the admin. Only a salted PBKDF2 hash is stored here, never the
+// password. GitHub Pages has no server, so this hides the page from casual visitors: writing
+// to the repository still requires the GitHub token below. To change the password, derive a
+// new salt and hash (PBKDF2-HMAC-SHA256, same iterations, 32 bytes) and replace both values.
+const GATE = {
+  iterations: 210000,
+  salt: 'LWkGeEr1D15altdBheW/xg==',
+  hash: 'Fku6rvcfRrEDqKHOnZUCWdbLj+8mwbQJEK8LZC4ogGY=',
+};
 
 const params = new URLSearchParams(location.search);
 const mockMode = params.has('mock') ? (params.get('mock') || '1') : '';
@@ -1080,6 +1091,110 @@ function saveCategory(form) {
   setStatus('info', 'Famille enregistrée dans la liste. Publiez pour la mettre en ligne.');
 }
 
+function base64ToBytes(value) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function sameBytes(a, b) {
+  // Constant-time comparison: always walks the full expected length.
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < b.length; i += 1) diff |= (a[i] ?? 0) ^ b[i];
+  return diff === 0;
+}
+
+async function checkPassword(password) {
+  if (!globalThis.crypto?.subtle) throw new Error('Ouvrez cette page en https pour saisir le mot de passe.');
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: base64ToBytes(GATE.salt), iterations: GATE.iterations },
+    key,
+    256,
+  );
+  return sameBytes(new Uint8Array(bits), base64ToBytes(GATE.hash));
+}
+
+function isUnlocked() {
+  try {
+    return sessionStorage.getItem(UNLOCK_KEY) === GATE.hash;
+  } catch {
+    return false;
+  }
+}
+
+function unlock() {
+  try { sessionStorage.setItem(UNLOCK_KEY, GATE.hash); } catch { /* private mode: stays unlocked until reload */ }
+}
+
+function lock() {
+  try { sessionStorage.removeItem(UNLOCK_KEY); } catch { /* nothing stored */ }
+}
+
+function renderGate(message) {
+  root.innerHTML = `
+    <section class="admin-login" data-theme="dark">
+      <a class="logo" href="./" aria-label="Prumysl — accueil"><svg class="logo__svg" viewBox="0 0 265 80" aria-hidden="true"><use href="#logo"/></svg></a>
+      <div class="admin-card admin-card--gate" data-theme="light">
+        <p class="eyebrow">Administration</p>
+        <h1 class="display">Accès privé</h1>
+        <p class="lead">Saisissez le mot de passe pour ouvrir l’administration du catalogue.</p>
+        <form data-gate novalidate>
+          <label class="admin-field"><span>Mot de passe</span>
+            <span class="admin-token">
+              <input name="password" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" required>
+              <button type="button" class="admin-textbtn" data-reveal>Afficher</button>
+            </span>
+            <p class="admin-err" data-gate-err role="alert"></p>
+          </label>
+          <div class="admin-actions"><button class="btn btn--solid" type="submit">Entrer</button></div>
+        </form>
+        <p class="admin-note">Le mot de passe reste valable jusqu’à la fermeture de cet onglet. Verrouiller ou Déconnexion le redemande.</p>
+      </div>
+    </section>`;
+  const form = root.querySelector('[data-gate]');
+  const err = root.querySelector('[data-gate-err]');
+  const input = form.elements.namedItem('password');
+  const submit = form.querySelector('button[type="submit"]');
+  if (message) err.textContent = message;
+  input.focus();
+  root.querySelector('[data-reveal]').addEventListener('click', () => {
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    root.querySelector('[data-reveal]').textContent = show ? 'Masquer' : 'Afficher';
+  });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const value = input.value;
+    if (!value) {
+      err.textContent = 'Saisissez le mot de passe.';
+      return;
+    }
+    err.textContent = '';
+    submit.disabled = true;
+    let ok = false;
+    try {
+      ok = await checkPassword(value);
+    } catch (error) {
+      err.textContent = error.message || 'Vérification impossible.';
+      submit.disabled = false;
+      return;
+    }
+    if (!ok) {
+      await sleep(900);
+      input.value = '';
+      err.textContent = 'Mot de passe incorrect. Réessayez.';
+      submit.disabled = false;
+      input.focus();
+      return;
+    }
+    input.value = '';
+    unlock();
+    startAdmin();
+  });
+}
+
 function renderLogin(message) {
   root.innerHTML = `
     <section class="admin-login" data-theme="dark">
@@ -1103,7 +1218,7 @@ function renderLogin(message) {
             </span>
             <p class="admin-err" data-login-err></p>
           </label>
-          <div class="admin-actions"><button class="btn btn--solid" type="submit">Se connecter</button></div>
+          <div class="admin-actions"><button class="btn btn--solid" type="submit">Se connecter</button> <button type="button" class="admin-textbtn" data-lock>Verrouiller</button></div>
         </form>
         <p class="admin-note">Le jeton reste dans ce navigateur seulement. Déconnexion l’efface. Ne le partagez pas : il permet de modifier le dépôt. Cette page n’est pas dans le menu du site, enregistrez-la.</p>
         ${mockMode ? '<p class="admin-mock">Mode démonstration : rien n’est envoyé à GitHub.</p>' : ''}
@@ -1112,6 +1227,10 @@ function renderLogin(message) {
   const form = root.querySelector('[data-login]');
   const err = root.querySelector('[data-login-err]');
   if (message) err.textContent = message;
+  root.querySelector('[data-lock]').addEventListener('click', () => {
+    lock();
+    renderGate();
+  });
   root.querySelector('[data-reveal]').addEventListener('click', () => {
     const input = form.elements.namedItem('token');
     const show = input.type === 'password';
@@ -1262,9 +1381,10 @@ function renderApp() {
     if (dirty() && !await confirmBox('Des modifications ne sont pas publiées. Se déconnecter quand même ?', 'Se déconnecter')) return;
     clearAllPending();
     forgetToken();
+    lock();
     baseline = null;
     draft = null;
-    renderLogin();
+    renderGate();
   });
   ui.list.addEventListener('click', onListClick);
   ui.families.addEventListener('click', onFamilyClick);
@@ -1504,7 +1624,20 @@ window.addEventListener('beforeunload', (event) => {
   event.returnValue = '';
 });
 
-async function boot() {
+function boot() {
+  if (!isUnlocked()) {
+    renderGate();
+    return;
+  }
+  startAdmin();
+}
+
+async function startAdmin() {
+  if (!isUnlocked()) {
+    renderGate();
+    return;
+  }
+  root.innerHTML = '<p class="admin-boot">Chargement de l\'administration…</p>';
   if (mockMode) {
     try {
       await prepareMock();

@@ -85,6 +85,7 @@
 .admin-field input[aria-invalid="true"],
 .admin-field textarea[aria-invalid="true"],
 .admin-field select[aria-invalid="true"] { border-bottom-color: #9f2d2d; }
+.admin-card--gate { width: min(480px, 100%); }
 .admin-token { display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: end; }
 .admin-err { min-height: 1.2em; margin: 0; font-size: 13px; color: #9f2d2d; }
 .admin-err:empty { display: none; }
