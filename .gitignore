@@ -2,6 +2,7 @@
 dist/
 
 # Local tooling and editor files
+.wrangler/
 .claude/
 node_modules/
 .vscode/

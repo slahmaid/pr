@@ -1,11 +1,16 @@
 // Prints the three admin secrets for the Cloudflare Worker, on this computer only.
 //
+// Windows PowerShell (shows stars while you type):
+//   powershell -ExecutionPolicy Bypass -File workers\admin-api\make-secrets.ps1
+//
+// Or:
 //   node workers/admin-api/make-secrets.mjs
 //
-// It asks for the admin password twice (nothing is shown while you type), then
-// prints ADMIN_PASSWORD_SALT, ADMIN_PASSWORD_HASH and SESSION_SECRET. Copy each
-// value into Cloudflare as a Secret. The password itself is never printed or saved.
+// It asks for the admin password twice, then prints ADMIN_PASSWORD_SALT,
+// ADMIN_PASSWORD_HASH and SESSION_SECRET. Copy each value into Cloudflare as a
+// Secret. The password itself is never printed or saved.
 // Run it again to change the password: a new salt is drawn every time.
+import readline from 'node:readline';
 import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { PASSWORD_ITERATIONS, RETIRED_SALTS } from './src/index.mjs';
 
@@ -17,38 +22,74 @@ function ask(question) {
       return;
     }
     stdout.write(question);
-    stdin.setRawMode(true);
+    readline.emitKeypressEvents(stdin);
+    let raw = false;
+    try {
+      stdin.setRawMode(true);
+      raw = true;
+    } catch {
+      raw = false;
+    }
     stdin.resume();
-    stdin.setEncoding('utf8');
     let value = '';
+    let finished = false;
     const done = (result, error) => {
-      stdin.setRawMode(false);
+      if (finished) return;
+      finished = true;
+      stdin.off('keypress', onKeypress);
+      stdin.off('data', onData);
+      if (raw) {
+        try { stdin.setRawMode(false); } catch { /* already restored */ }
+      }
       stdin.pause();
-      stdin.removeListener('data', onData);
       stdout.write('\n');
       if (error) reject(error);
       else resolve(result);
     };
-    const onData = (chunk) => {
-      for (const ch of chunk) {
-        if (ch === '\r' || ch === '\n') return done(value);
-        if (ch === '\u0003') return done('', new Error('Annulé.'));
-        if (ch === '\u0008' || ch === '\u007f') value = value.slice(0, -1);
-        else if (ch >= ' ') value += ch;
+    const onChar = (ch) => {
+      if (!ch) return;
+      if (ch === '\r' || ch === '\n') return done(value);
+      if (ch === '\u0003') return done('', new Error('Annulé.'));
+      if (ch === '\u0008' || ch === '\u007f') {
+        if (value.length) {
+          value = value.slice(0, -1);
+          if (raw) stdout.write('\b \b');
+        }
+        return;
       }
-      return undefined;
+      if (ch >= ' ') {
+        value += ch;
+        if (raw) stdout.write('*');
+      }
     };
+    const onKeypress = (str) => onChar(str || '');
+    const onData = (chunk) => {
+      if (raw) return;
+      for (const ch of String(chunk)) onChar(ch);
+    };
+    stdin.on('keypress', onKeypress);
     stdin.on('data', onData);
   });
 }
 
-const password = await ask('Nouveau mot de passe admin : ');
+function readStdinPassword() {
+  return new Promise((resolve, reject) => {
+    let text = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => { text += chunk; });
+    process.stdin.on('end', () => resolve(text.replace(/\r?\n$/, '')));
+    process.stdin.on('error', reject);
+  });
+}
+
+const fromStdin = process.argv.includes('--from-stdin');
+const password = fromStdin ? await readStdinPassword() : await ask('Nouveau mot de passe admin : ');
 if (!password) {
   console.error('Mot de passe vide. Rien n’a été créé.');
   process.exit(1);
 }
 if (password.length < 12) console.warn('Conseil : 12 caractères ou plus, c’est plus sûr.');
-if (password !== await ask('Retapez-le : ')) {
+if (!fromStdin && password !== await ask('Retapez-le : ')) {
   console.error('Les deux saisies sont différentes. Rien n’a été créé.');
   process.exit(1);
 }

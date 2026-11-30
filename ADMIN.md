@@ -40,10 +40,10 @@ Le Worker a besoin de quatre secrets. Leurs noms (les valeurs ne s’écrivent n
 **Les trois premiers** : sur votre ordinateur, dans PowerShell, dans le dossier du site :
 
 ```
-node workers/admin-api/make-secrets.mjs
+powershell -ExecutionPolicy Bypass -File workers\admin-api\make-secrets.ps1
 ```
 
-Le script demande le mot de passe deux fois (rien ne s’affiche quand vous tapez), puis affiche les trois valeurs. Il n’enregistre rien.
+Le script demande le mot de passe deux fois (des étoiles s’affichent), puis affiche les trois valeurs. Il n’enregistre rien. Autre possibilité : `node workers/admin-api/make-secrets.mjs`.
 
 **Le jeton GitHub** :
 
@@ -65,7 +65,7 @@ Ou, depuis le dossier `workers/admin-api`, avec Wrangler : `npx wrangler secret 
 
 ## Changer le mot de passe
 
-On ne touche pas à la page. Relancez `node workers/admin-api/make-secrets.mjs` avec le nouveau mot de passe, puis remplacez dans Cloudflare les secrets `ADMIN_PASSWORD_SALT` et `ADMIN_PASSWORD_HASH`. Pour fermer aussi toutes les sessions ouvertes, remplacez `SESSION_SECRET`.
+On ne touche pas à la page. Relancez `powershell -ExecutionPolicy Bypass -File workers\admin-api\make-secrets.ps1` avec le nouveau mot de passe, puis remplacez dans Cloudflare les secrets `ADMIN_PASSWORD_SALT` et `ADMIN_PASSWORD_HASH`. Pour fermer aussi toutes les sessions ouvertes, remplacez `SESSION_SECRET`.
 
 ## Changer le jeton GitHub
 
